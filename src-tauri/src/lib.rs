@@ -30,6 +30,7 @@ struct UsageRecord {
     app_type: String,
     model: String,
     output_tps: f64,
+    speed_basis: &'static str,
     created_at: i64,
 }
 
@@ -88,20 +89,57 @@ fn normalize_app(app_type: &str) -> &str {
     }
 }
 
-fn generation_ms(latency_ms: i64, first_token_ms: Option<i64>, duration_ms: Option<i64>) -> i64 {
+fn measured_generation_ms(
+    app_type: &str,
+    latency_ms: i64,
+    first_token_ms: Option<i64>,
+) -> Option<i64> {
+    // Desktop's buffered feed reports first arrival inconsistently, even when
+    // draining takes several seconds. No remainder threshold can repair TTFT.
+    if app_type == "claude-desktop" {
+        return None;
+    }
+    // Claude's buffered feed can report TTFT at completion. This heuristic
+    // must not apply to Codex: long waits followed by short output are valid.
+    let minimum_generation_ms = if normalize_app(app_type) == "claude" {
+        (latency_ms / 10).max(100)
+    } else {
+        1
+    };
     match first_token_ms {
-        Some(ttft) if ttft >= 0 && latency_ms > ttft => latency_ms - ttft,
-        _ => duration_ms
+        Some(ttft) if ttft >= 0 && latency_ms.saturating_sub(ttft) >= minimum_generation_ms => {
+            Some(latency_ms - ttft)
+        }
+        _ => None,
+    }
+}
+
+fn generation_ms(
+    app_type: &str,
+    latency_ms: i64,
+    first_token_ms: Option<i64>,
+    duration_ms: Option<i64>,
+) -> i64 {
+    if app_type == "claude-desktop" && latency_ms > 0 {
+        return latency_ms;
+    }
+    measured_generation_ms(app_type, latency_ms, first_token_ms).unwrap_or_else(|| {
+        duration_ms
             .filter(|value| *value > 0)
             .unwrap_or(latency_ms)
-            .max(0),
-    }
+            .max(0)
+    })
 }
 
 impl RawUsage {
     fn into_record(self) -> UsageRecord {
         let app_type = normalize_app(&self.app_type).to_string();
-        let generation_ms = generation_ms(self.latency_ms, self.first_token_ms, self.duration_ms);
+        let generation_ms = generation_ms(
+            &self.app_type,
+            self.latency_ms,
+            self.first_token_ms,
+            self.duration_ms,
+        );
         let output_tps = if generation_ms > 0 {
             self.output_tokens as f64 * 1000.0 / generation_ms as f64
         } else {
@@ -113,6 +151,17 @@ impl RawUsage {
             app_type,
             model: self.model,
             output_tps,
+            speed_basis: if measured_generation_ms(
+                &self.app_type,
+                self.latency_ms,
+                self.first_token_ms,
+            )
+            .is_some()
+            {
+                "generation"
+            } else {
+                "requestAverage"
+            },
             created_at: self.created_at,
         }
     }
@@ -166,6 +215,7 @@ fn query_usage(path: &Path) -> Result<UsageSnapshot, String> {
                  WHERE app_type IN ('claude', 'claude-desktop', 'claude_code')
                    AND status_code >= 200 AND status_code < 300
                    AND output_tokens > 0
+                   AND (latency_ms > 0 OR duration_ms > 0)
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT 120
              )
@@ -180,6 +230,7 @@ fn query_usage(path: &Path) -> Result<UsageSnapshot, String> {
                  WHERE app_type = 'codex'
                    AND status_code >= 200 AND status_code < 300
                    AND output_tokens > 0
+                   AND (latency_ms > 0 OR duration_ms > 0)
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT 120
              )
@@ -683,20 +734,93 @@ mod tests {
 
     #[test]
     fn generation_speed_excludes_first_token_wait() {
-        assert_eq!(generation_ms(10_000, Some(2_500), None), 7_500);
+        assert_eq!(generation_ms("claude", 10_000, Some(2_500), None), 7_500);
     }
 
     #[test]
     fn generation_speed_falls_back_to_duration_then_latency() {
-        assert_eq!(generation_ms(10_000, None, Some(8_000)), 8_000);
-        assert_eq!(generation_ms(10_000, Some(-1), Some(8_000)), 8_000);
-        assert_eq!(generation_ms(10_000, None, None), 10_000);
-        assert_eq!(generation_ms(10_000, Some(10_000), None), 10_000);
+        assert_eq!(generation_ms("claude", 10_000, None, Some(8_000)), 8_000);
+        assert_eq!(
+            generation_ms("claude", 10_000, Some(-1), Some(8_000)),
+            8_000
+        );
+        assert_eq!(generation_ms("claude", 10_000, None, None), 10_000);
+        assert_eq!(generation_ms("claude", 10_000, Some(10_000), None), 10_000);
     }
 
     #[test]
     fn valid_first_token_takes_precedence_over_duration() {
-        assert_eq!(generation_ms(10_000, Some(2_000), Some(5_000)), 8_000);
+        assert_eq!(
+            generation_ms("claude", 10_000, Some(2_000), Some(5_000)),
+            8_000
+        );
+    }
+
+    #[test]
+    fn buffered_first_token_timing_falls_back_to_full_request_time() {
+        // Actual Claude Desktop record behind the reported 177000 t/s spike.
+        assert_eq!(generation_ms("claude", 4_149, Some(4_148), None), 4_149);
+        assert_eq!(generation_ms("claude", 8_750, Some(8_747), None), 8_750);
+        assert_eq!(
+            generation_ms("claude", 4_149, Some(4_148), Some(4_000)),
+            4_000
+        );
+        assert_eq!(generation_ms("claude", 4_149, Some(4_148), Some(0)), 4_149);
+        assert_eq!(generation_ms("claude", 4_149, Some(4_148), Some(-1)), 4_149);
+        assert_eq!(generation_ms("claude", 4_149, Some(4_200), None), 4_149);
+        assert_eq!(generation_ms("claude", 4_149, Some(4_050), None), 4_149);
+        assert_eq!(generation_ms("claude", 1_000, Some(900), None), 100);
+        // Buffer draining can take hundreds of milliseconds or several seconds.
+        assert_eq!(generation_ms("claude", 20_521, Some(19_695), None), 20_521);
+        assert_eq!(generation_ms("claude", 30_919, Some(28_721), None), 30_919);
+        assert_eq!(generation_ms("claude", 10_000, Some(9_001), None), 10_000);
+        assert_eq!(generation_ms("claude", 10_000, Some(9_000), None), 1_000);
+    }
+
+    #[test]
+    fn claude_buffered_response_does_not_inflate_latest_or_chart_speed() {
+        let path = test_database();
+        insert_usage(&path, "buffered", "claude-desktop", 177, 200, 100);
+        let connection = Connection::open(&path).unwrap();
+        connection.execute(
+            "UPDATE proxy_request_logs SET latency_ms = 4149, first_token_ms = 4148, duration_ms = NULL",
+            [],
+        ).unwrap();
+        drop(connection);
+        let snapshot = query_usage(&path).unwrap();
+        let claude = &snapshot.apps[0];
+        let expected = 177.0 / 4.149;
+        assert!((claude.latest.as_ref().unwrap().output_tps - expected).abs() < 0.0001);
+        assert!((claude.history[0].output_tps - expected).abs() < 0.0001);
+        assert_eq!(
+            claude.latest.as_ref().unwrap().speed_basis,
+            "requestAverage"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn claude_desktop_uses_request_average_even_for_long_buffer_draining() {
+        // Actual record that passed the previous heuristic and showed 996 t/s.
+        let record = RawUsage {
+            request_id: "desktop-buffered".into(),
+            app_type: "claude-desktop".into(),
+            model: "model".into(),
+            output_tokens: 5827,
+            latency_ms: 27_949,
+            first_token_ms: Some(22_099),
+            duration_ms: None,
+            created_at: 1,
+        }
+        .into_record();
+        assert!((record.output_tps - 5827.0 / 27.949).abs() < 0.0001);
+        assert_eq!(record.speed_basis, "requestAverage");
+        assert_eq!(
+            generation_ms("claude-desktop", 27_949, Some(22_099), Some(5850)),
+            27_949
+        );
+        assert_eq!(generation_ms("claude-desktop", 0, None, Some(5000)), 5000);
+        assert_eq!(generation_ms("codex", 27_949, Some(22_099), None), 5850);
     }
 
     #[test]
@@ -713,6 +837,90 @@ mod tests {
         }
         .into_record();
         assert!((record.output_tps - 40.0).abs() < f64::EPSILON);
+        assert_eq!(record.speed_basis, "generation");
+    }
+
+    #[test]
+    fn codex_long_wait_and_short_output_keep_measured_generation_time() {
+        // Real Codex samples: a small output fraction does not mean buffering.
+        for (tokens, latency, ttft) in [(90, 24_191, 22_939), (44, 2_884, 2_815)] {
+            let record = RawUsage {
+                request_id: "codex-short-output".into(),
+                app_type: "codex".into(),
+                model: "model".into(),
+                output_tokens: tokens,
+                latency_ms: latency,
+                first_token_ms: Some(ttft),
+                duration_ms: Some(latency),
+                created_at: 1,
+            }
+            .into_record();
+            let expected = tokens as f64 * 1000.0 / (latency - ttft) as f64;
+            assert!((record.output_tps - expected).abs() < 0.0001);
+            assert_eq!(record.speed_basis, "generation");
+        }
+    }
+
+    #[test]
+    fn codex_invalid_first_token_uses_duration_then_latency() {
+        for ttft in [None, Some(-1), Some(10_000), Some(10_001)] {
+            assert_eq!(generation_ms("codex", 10_000, ttft, Some(8_000)), 8_000);
+            assert_eq!(generation_ms("codex", 10_000, ttft, None), 10_000);
+        }
+        assert_eq!(generation_ms("codex", 0, None, Some(5_000)), 5_000);
+        assert_eq!(generation_ms("codex", 0, None, None), 0);
+    }
+
+    #[test]
+    fn query_excludes_untimed_records_before_applying_history_limit() {
+        let path = test_database();
+        for app_type in ["claude", "codex"] {
+            insert_usage(&path, &format!("valid-{app_type}"), app_type, 300, 200, 1);
+            for i in 0..121 {
+                insert_usage(
+                    &path,
+                    &format!("untimed-{app_type}-{i}"),
+                    app_type,
+                    2277,
+                    200,
+                    100 + i,
+                );
+            }
+        }
+        let connection = Connection::open(&path).unwrap();
+        connection.execute(
+            "UPDATE proxy_request_logs SET latency_ms = 0, first_token_ms = NULL, duration_ms = NULL
+             WHERE request_id LIKE 'untimed-%'",
+            [],
+        ).unwrap();
+        drop(connection);
+        let snapshot = query_usage(&path).unwrap();
+        for app in &snapshot.apps {
+            assert_eq!(app.history.len(), 1);
+            let latest = app.latest.as_ref().unwrap();
+            assert_eq!(latest.request_id, format!("valid-{}", app.app_type));
+            assert!((latest.output_tps - 40.0).abs() < 0.0001);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn query_keeps_duration_only_codex_records() {
+        let path = test_database();
+        insert_usage(&path, "duration-only", "codex", 100, 200, 1);
+        let connection = Connection::open(&path).unwrap();
+        connection.execute(
+            "UPDATE proxy_request_logs SET latency_ms = 0, first_token_ms = NULL, duration_ms = 5000",
+            [],
+        ).unwrap();
+        drop(connection);
+        let snapshot = query_usage(&path).unwrap();
+        assert!((snapshot.apps[1].latest.as_ref().unwrap().output_tps - 20.0).abs() < 0.0001);
+        assert_eq!(
+            snapshot.apps[1].latest.as_ref().unwrap().speed_basis,
+            "requestAverage"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

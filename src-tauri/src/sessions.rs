@@ -37,6 +37,8 @@ pub struct SessionSource {
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
     id: String,
+    parent_id: Option<String>,
+    agent_name: Option<String>,
     app_type: String,
     project: String,
     cwd: String,
@@ -108,13 +110,31 @@ fn blocks_text(value: &Value) -> String {
 
 impl SessionState {
     fn new(app: &str, path: &Path) -> Self {
+        let file_id = path.file_stem().unwrap_or_default().to_string_lossy();
+        let parent_id = (app == "claude"
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "subagents"))
+        .then(|| {
+            path.parent()?
+                .parent()?
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .flatten();
+        let agent_name = parent_id
+            .as_ref()
+            .map(|_| file_id.trim_start_matches("agent-").to_string());
+        let id = parent_id.as_ref().map_or_else(
+            || file_id.to_string(),
+            |parent| format!("{parent}::{file_id}"),
+        );
         Self {
             view: SessionView {
-                id: path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
+                id,
+                parent_id,
+                agent_name,
                 app_type: app.into(),
                 project: "未知项目".into(),
                 cwd: String::new(),
@@ -206,6 +226,17 @@ impl SessionState {
                     self.view.id = id.into();
                 }
                 self.cwd(string(p, "cwd"));
+                let spawn = &p["source"]["subagent"]["thread_spawn"];
+                let parent = string(spawn, "parent_thread_id");
+                if !parent.is_empty() {
+                    self.view.parent_id = Some(parent.into());
+                    let name = string(spawn, "agent_nickname");
+                    self.view.agent_name = Some(if name.is_empty() {
+                        self.view.id.clone()
+                    } else {
+                        name.into()
+                    });
+                }
             }
             ("turn_context", _) => self.cwd(string(p, "cwd")),
             ("event_msg", "task_started" | "turn_started") => {
@@ -332,17 +363,23 @@ impl SessionState {
     }
 
     fn claude(&mut self, row: &Value) {
-        // Subagent files reuse the parent session ID; don't let their output
-        // replace the main conversation when snapshots are merged by ID.
-        if row["isSidechain"].as_bool() == Some(true) {
+        // Dedicated subagent files get distinct IDs. Ignore sidechain copies in
+        // the main file so they cannot overwrite the parent's turn or entries.
+        if row["isSidechain"].as_bool() == Some(true) && self.view.parent_id.is_none() {
             return;
         }
         let time = timestamp(&row["timestamp"]).unwrap_or(0);
         let id = string(row, "sessionId");
-        if !id.is_empty() {
+        if !id.is_empty() && self.view.parent_id.is_none() {
             self.view.id = id.into();
         }
         self.cwd(string(row, "cwd"));
+        // Request markers keep a Claude agent active while waiting for the next
+        // complete message. They carry no displayable text or reasoning.
+        if string(row, "type") == "api-request" {
+            self.view.last_active_at = self.view.last_active_at.max(time);
+            self.view.status = "active".into();
+        }
         let content = &row["message"]["content"];
         let blocks = content.as_array();
         match string(row, "type") {
@@ -834,6 +871,70 @@ mod tests {
         state.apply(&event("item_completed", json!({"item":{"type":"CommandExecution","id":"command","command":["cargo","test"],"aggregated_output":"passed"}})));
         assert_eq!(state.view.entries[0].title, "cargo test");
         assert_eq!(state.view.entries[0].text, "passed");
+    }
+
+    #[test]
+    fn claude_subagents_have_unique_ids_and_keep_parent_output_separate() {
+        let fixture = Fixture::new();
+        let child_dir = fixture.0.join("parent/subagents");
+        fs::create_dir_all(&child_dir).unwrap();
+        write_rows(
+            &fixture.0.join("parent.jsonl"),
+            &[
+                json!({"type":"user","sessionId":"parent","uuid":"u","cwd":"E:/work/project","timestamp":NOW-30_000,"message":{"content":"开始"}}),
+                json!({"type":"assistant","sessionId":"parent","uuid":"m","timestamp":NOW-20_000,"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"主会话等待子任务"}]}}),
+            ],
+        );
+        for agent in ["one", "two"] {
+            write_rows(
+                &child_dir.join(format!("agent-{agent}.jsonl")),
+                &[
+                    json!({"type":"user","isSidechain":true,"agentId":agent,"sessionId":"parent","uuid":"u","cwd":"E:/work/project","timestamp":NOW-1000,"message":{"content":"子任务"}}),
+                    json!({"type":"assistant","isSidechain":true,"agentId":agent,"sessionId":"parent","uuid":"a","timestamp":NOW,"message":{"stop_reason":"tool_use","content":[{"type":"text","text":"子任务输出"},{"type":"thinking","thinking":"private"}]}}),
+                ],
+            );
+        }
+        let mut monitor = SessionMonitor::new(vec![("claude".into(), fixture.0.clone())]);
+        monitor.discover();
+        let snapshot = monitor.poll(NOW);
+        assert_eq!(snapshot.sessions.len(), 3);
+        let parent = snapshot.sessions.iter().find(|s| s.id == "parent").unwrap();
+        assert_eq!(parent.preview, "主会话等待子任务");
+        assert_eq!(parent.status, "completed");
+        for agent in ["one", "two"] {
+            let child = snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == format!("parent::agent-{agent}"))
+                .unwrap();
+            assert_eq!(child.parent_id.as_deref(), Some("parent"));
+            assert_eq!(child.agent_name.as_deref(), Some(agent));
+            assert_eq!(child.preview, "子任务输出");
+            assert_eq!(child.entries.len(), 1);
+        }
+    }
+
+    #[test]
+    fn claude_request_marker_keeps_waiting_agent_active_without_exposing_content() {
+        let mut state = SessionState::new("claude", Path::new("parent/subagents/agent-one.jsonl"));
+        state.apply(&json!({"type":"assistant","isSidechain":true,"timestamp":NOW,"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"上一条输出"}]}}));
+        state.apply(&json!({"type":"api-request","timestamp":NOW+RECENT_MS,"agentId":"one"}));
+        let view = state.snapshot(NOW + RECENT_MS + 1000);
+        assert_eq!(view.status, "active");
+        assert_eq!(view.preview, "上一条输出");
+        assert_eq!(view.entries.len(), 1);
+    }
+
+    #[test]
+    fn codex_subagent_metadata_associates_output_with_parent() {
+        let mut state = SessionState::new("codex", Path::new("child.jsonl"));
+        state.apply(&json!({"type":"session_meta","payload":{"id":"child","cwd":"E:/work/project","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","agent_nickname":"Mendel","depth":1}}}}}));
+        state.apply(&event("task_started", json!({"turn_id":"child-turn"})));
+        state.apply(&message("child-message", "正在检查子任务"));
+        assert_eq!(state.view.id, "child");
+        assert_eq!(state.view.parent_id.as_deref(), Some("parent"));
+        assert_eq!(state.view.agent_name.as_deref(), Some("Mendel"));
+        assert_eq!(state.view.preview, "正在检查子任务");
     }
 
     #[test]

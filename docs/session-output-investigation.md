@@ -73,3 +73,7 @@ Claude 的正文位于 `assistant.message.content` 中 `type=text` 的块；工�
 Codex 明确轮次超过 10 分钟无更新、Claude 推断活动超过 2 分钟无更新时变为未知。内存快照保留最近一小时、最多 30 个会话，每个最多 60 条、每条最多 6000 字符；监控条展示最新内容的前 600 字符，悬停可读更多文字。前端已完成状态的展示时间与速度保留时间一致。
 
 原生验证脚本 `scripts/check-sessions.py` 使用合成日志和隔离配置，验证同一监控条中的速度、曲线、输出、增量更新、半行、去重、滚轮切换与宽度设置；不需要调用模型服务。
+
+2026-11-10 补充：本机 Claude 的活跃子代理日志位于 `<sessionId>/subagents/agent-<agentId>.jsonl`，复用父 `sessionId`，并带 `isSidechain: true`。现为这些文件生成独立 ID 和父会话关联，不再直接丢弃；主文件中的 sidechain 副本仍忽略，防止覆盖主会话状态。`api-request` 仅用于刷新活动时间，不展示请求正文。
+
+本机 Codex 子代理的 `session_meta.payload.source.subagent.thread_spawn` 包含 `parent_thread_id` 和 `agent_nickname`，现用于归组和显示来源。前端按主会话归组，选择本轮最新的可见输出，子代理内容标为“子代理 名称”；主会话后续输出会自动接回。已完成子代理遵循保留时间，新主轮次不回放旧子任务。原生验证同时覆盖两类子代理的发现、增量更新、来源标识、独立存储及主会话恢复输出。

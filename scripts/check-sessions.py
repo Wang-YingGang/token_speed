@@ -228,13 +228,50 @@ with (WORK / "process.log").open("w", encoding="utf-8") as output:
                 assert not failures, {"mode":mode,"font":font,"clippedGlyphs":failures}
         invoke(main, "set_monitor_settings", {"patch":{"displayMode":"codex","fontSize":11}})
         screenshot(main, "06-descenders-fixed")
+        # Quiet main conversations use subagent output in the same project slot.
+        invoke(main, "set_monitor_settings", {"patch":{"displayMode":"both"}})
+        child_meta = meta("codex-child", "projectmp client pgyjq")
+        child_meta["payload"]["source"] = {"subagent":{"thread_spawn":{
+            "parent_thread_id":"new-session","agent_nickname":"Mendel","depth":1}}}
+        write(CODEX / "child.jsonl", [child_meta, event("task_started",turn_id="child"), reply("child-output", "Codex 子任务正在验证")])
+        claude_child = CLAUDE / "claude-live" / "subagents" / "agent-worker.jsonl"
+        claude_child.parent.mkdir(parents=True)
+        write(claude_child, [
+            {"type":"user","isSidechain":True,"agentId":"worker","sessionId":"claude-live","uuid":"child-user","cwd":"E:/work/myproject","timestamp":int(time.time()*1000),"message":{"content":"子任务"}},
+            {"type":"assistant","isSidechain":True,"agentId":"worker","sessionId":"claude-live","uuid":"child-assistant","timestamp":int(time.time()*1000),"message":{"stop_reason":"tool_use","content":[{"type":"text","text":"Claude 子任务正在验证"},{"type":"thinking","thinking":"private-reasoning"}]}}
+        ])
+        wait_for(lambda: "子代理 Mendel" in js(main, f"{preview}.textContent"), "Codex child output not associated with parent")
+        wait_for(lambda: "子代理 worker" in js(main, "document.querySelector('.claude .session-output').textContent"), "Claude sidechain output not shown")
+        assert js(main, f"{inline}.dataset.sessionId") == "new-session"
+        assert js(main, "document.querySelector('.claude .session-inline').dataset.sessionId") == "claude-live"
+        assert not js(main, "document.querySelector('.claude .session-project').textContent.includes('/2')"), "child consumed a second conversation slot"
+        snapshot = invoke(main, "get_sessions")["sessions"]
+        assert next(s for s in snapshot if s["id"] == "claude-live")["preview"] == "已经找到配置问题，正在验证修复。"
+        assert all("private-reasoning" not in e["text"] for s in snapshot for e in s["entries"])
+        screenshot(main, "07-subagent-output")
+        write(CODEX / "child.jsonl", [reply("child-next", "Codex 子任务增量更新")], "a")
+        wait_for(lambda: "子任务增量更新" in js(main, f"{preview}.textContent"), "child append not shown")
+        write(CODEX / "new.jsonl", [reply("parent-resumed", "主会话恢复输出")], "a")
+        write(CLAUDE / "live.jsonl", [{"type":"assistant","uuid":"parent-resumed","timestamp":int(time.time()*1000),"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Claude 主会话恢复输出"}]}}], "a")
+        wait_for(lambda: js(main, f"{preview}.textContent") == "主会话恢复输出", "Codex main output did not take over")
+        wait_for(lambda: js(main, "document.querySelector('.claude .session-output').textContent") == "Claude 主会话恢复输出", "Claude main output did not take over")
+        # Desktop TTFT is unreliable even if the remainder spans seconds.
+        with sqlite3.connect(db) as connection:
+            connection.execute("INSERT INTO proxy_request_logs VALUES (?,?,?,5827,27949,22099,NULL,?,200)",
+                ("desktop-average", "claude-desktop", "demo", int(time.time())))
+        wait_for(lambda: "208" in js(main, "document.querySelector('.claude .taskbar-speed').textContent"), "desktop request average not displayed")
+        assert "请求平均速度" in js(main, "document.querySelector('.claude').title")
+        record = invoke(main, "get_snapshot")["apps"][0]["latest"]
+        assert abs(record["outputTps"] - 5827 / 27.949) < .0001
+        assert record["speedBasis"] == "requestAverage"
+        screenshot(main, "08-desktop-average")
         # Removing feeds returns the inline region to its waiting state.
-        for path in list(CODEX.glob("*.jsonl")) + list(CLAUDE.glob("*.jsonl")):
+        for path in list(CODEX.rglob("*.jsonl")) + list(CLAUDE.rglob("*.jsonl")):
             path.unlink()
         wait_for(lambda: not invoke(main, "get_sessions")["sessions"], "deleted feeds not removed")
         wait_for(lambda: "等待会话输出" in js(main, f"{preview}.textContent"), "inline empty state not shown")
         screenshot(main, "04-inline-empty")
-        print("Native inline session tests passed: speed + chart + output, taskbar/floating, append, deduplication, partial UTF-8, unchanged mtime, scrolling, stable animation, wheel switching, completion, width, toggle, single-app mode and empty state.")
+        print("Native inline session tests passed: speed + chart + output, taskbar/floating, append, deduplication, partial UTF-8, unchanged mtime, scrolling, stable animation, wheel switching, completion, width, toggle, single-app mode, Claude/Codex subagents, main output resumption and empty state.")
         print(f"Artifacts: {WORK}")
     finally:
         process.terminate()

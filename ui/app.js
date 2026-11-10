@@ -39,7 +39,8 @@ function formatSpeed(value) {
 function recordDescription(app) {
   if (!app?.latest) return "暂无完成记录";
   const time = recordTime(app.latest);
-  return `上次完成速度 ${formatSpeed(app.latest.outputTps)} t/s\n${time ? `记录时间 ${new Date(time).toLocaleString("zh-CN", { hour12:false })}` : "记录时间未知"}\n${app.latest.model || ""}`;
+  const label = app.latest.speedBasis === "requestAverage" ? "上次请求平均速度" : "上次完成速度";
+  return `${label} ${formatSpeed(app.latest.outputTps)} t/s\n${time ? `记录时间 ${new Date(time).toLocaleString("zh-CN", { hour12:false })}` : "记录时间未知"}\n${app.latest.model || ""}`;
 }
 function renderMonitor() {
   if (isSettings) return;
@@ -79,7 +80,8 @@ function renderMonitor() {
         inline.dataset.sessionId = session.id;
         project.textContent = `${session.project}${sessions.length > 1 ? ` ${sessions.indexOf(session) + 1}/${sessions.length}` : ""}`;
         text.textContent = output.replace(/\s+/g, " ").trim().slice(0, 600);
-        inline.title = `${session.project} · ${statusLabel(session.status)}${session.startedAt ? ` · ${durationLabel(session.startedAt)}` : ""}\n${output.slice(0, 2000)}${sessions.length > 1 ? "\n每 8 秒切换会话 · 滚轮手动切换" : ""}\n悬停暂停滚动 · 随完整消息更新`;
+        const source = session.outputSession || session;
+        inline.title = `${session.project} · ${statusLabel(session.status)}${source.startedAt ? ` · ${durationLabel(source.startedAt)}` : ""}\n${output.slice(0, 2000)}${sessions.length > 1 ? "\n每 8 秒切换会话 · 滚轮手动切换" : ""}\n悬停暂停滚动 · 随完整消息更新`;
         row.title += `\n${inline.title}`;
       } else {
         const source = sessionSnapshot.sources.find((s) => s.appType === type);

@@ -1,0 +1,30 @@
+name: Start v0.7.0 release
+on:
+  push:
+    branches:
+      - release/v0.7.0
+    paths:
+      - .github/workflows/start-v0.7.0.yml
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: start-v0.7.0
+  cancel-in-progress: false
+jobs:
+  start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_SHA: 824683e63fb292905747683509f36ec1b52bc5fb
+    steps:
+      - name: Tag the verified release commit and dispatch existing release workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)"
+          test "$current" = "$RELEASE_SHA"
+          gh api --method POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/v0.7.0 -f sha="$RELEASE_SHA"
+          gh workflow run release.yml --ref main -f tag=v0.7.0
